@@ -1,0 +1,175 @@
+alter table public.orders add column if not exists delivery_failed_at timestamptz;
+
+CREATE OR REPLACE FUNCTION public.workshop_order_action(p_order_id uuid, p_action text, p_index integer DEFAULT NULL::integer, p_value text DEFAULT NULL::text)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO ''
+AS $function$
+declare
+  actor_role text := coalesce((select private.user_role()), '');
+  current_order public.orders%rowtype;
+  item jsonb;
+  item_station text;
+begin
+  if actor_role not in ('admin', 'szef', 'kelner', 'kuchnia', 'kierowca') then
+    raise exception 'Brak uprawnień.' using errcode = '42501';
+  end if;
+
+  select * into current_order from public.orders where id = p_order_id for update;
+  if not found then
+    raise exception 'Zamówienie nie istnieje.' using errcode = 'P0002';
+  end if;
+
+  if actor_role = 'kierowca' and current_order.type <> 'Dostawa' then
+    raise exception 'Kierowca obsługuje tylko dowozy.' using errcode = '42501';
+  end if;
+
+  perform set_config('app.workshop_action', 'on', true);
+
+  if p_index is not null then
+    item := current_order.items -> p_index;
+    if item is null then
+      raise exception 'Pozycja nie istnieje.' using errcode = '22023';
+    end if;
+    item_station := coalesce(item->>'station', 'kitchen');
+  end if;
+
+  case p_action
+    when 'accept' then
+      if actor_role not in ('admin', 'szef', 'kelner') or current_order.status <> 'new' then
+        raise exception 'Nie można zaakceptować tego zamówienia.' using errcode = '42501';
+      end if;
+      update public.orders set status = 'preparing', started_at = now() where id = p_order_id;
+
+    when 'toggle_item' then
+      if current_order.status not in ('preparing', 'ready')
+        or (item_station = 'kitchen' and actor_role not in ('admin', 'szef', 'kuchnia'))
+        or (item_station = 'cashier' and actor_role not in ('admin', 'szef', 'kelner')) then
+        raise exception 'Nie można zmienić tej pozycji.' using errcode = '42501';
+      end if;
+      update public.orders
+      set items = jsonb_set(items, array[p_index::text], (items -> p_index) - 'problem' || jsonb_build_object('done', p_value = 'true'))
+      where id = p_order_id;
+
+    when 'report_problem' then
+      if current_order.status not in ('preparing', 'ready')
+        or (item_station = 'kitchen' and actor_role not in ('admin', 'szef', 'kuchnia'))
+        or (item_station = 'cashier' and actor_role not in ('admin', 'szef', 'kelner')) then
+        raise exception 'Nie można zgłosić problemu.' using errcode = '42501';
+      end if;
+      update public.orders
+      set items = jsonb_set(items, array[p_index::text], (items -> p_index) || jsonb_build_object('problem', left(coalesce(nullif(trim(p_value), ''), 'Problem'), 120), 'done', false))
+      where id = p_order_id;
+
+    when 'resolve_problem' then
+      if actor_role not in ('admin', 'szef', 'kelner') then
+        raise exception 'Problem rozwiązuje bar.' using errcode = '42501';
+      end if;
+      update public.orders set items = jsonb_set(items, array[p_index::text], (items -> p_index) - 'problem') where id = p_order_id;
+
+    when 'cancel_item' then
+      if actor_role not in ('admin', 'szef', 'kelner') or current_order.status not in ('new', 'preparing', 'ready') then
+        raise exception 'Pozycję anuluje bar.' using errcode = '42501';
+      end if;
+      update public.orders
+      set items = jsonb_set(items, array[p_index::text], (items -> p_index) - 'problem' || jsonb_build_object('cancelled', p_value <> 'false'))
+      where id = p_order_id;
+
+    when 'start_delivery' then
+      if actor_role not in ('admin', 'szef', 'kelner', 'kierowca') or current_order.type <> 'Dostawa' or current_order.status <> 'ready' then
+        raise exception 'Zamówienie nie jest gotowe do wyjazdu.' using errcode = '42501';
+      end if;
+      if current_order.out_for_delivery_at is not null then
+        raise exception 'To zamówienie jest już w trasie.' using errcode = '42501';
+      end if;
+      if current_order.delivery_failed_at is not null then
+        raise exception 'Klient nie odebrał – bar musi zdecydować, czy wysłać ponownie.' using errcode = '42501';
+      end if;
+      update public.orders
+      set out_for_delivery_at = now(), driver_id = auth.uid(), delivery_note = null
+      where id = p_order_id;
+
+    when 'return_delivery' then
+      if actor_role not in ('admin', 'szef', 'kelner', 'kierowca') or current_order.status <> 'ready' or current_order.out_for_delivery_at is null then
+        raise exception 'To zamówienie nie jest w trasie.' using errcode = '42501';
+      end if;
+      update public.orders
+      set out_for_delivery_at = null, driver_id = null, delivery_note = left(nullif(trim(p_value), ''), 200)
+      where id = p_order_id;
+
+    when 'report_no_pickup' then
+      if actor_role not in ('admin', 'szef', 'kelner', 'kierowca') or current_order.status <> 'ready' or current_order.out_for_delivery_at is null then
+        raise exception 'To zamówienie nie jest w trasie.' using errcode = '42501';
+      end if;
+      update public.orders
+      set out_for_delivery_at = null, driver_id = null, delivery_failed_at = now(),
+          delivery_note = left(coalesce(nullif(trim(p_value), ''), 'Klient nie odebrał'), 200)
+      where id = p_order_id;
+
+    when 'resolve_no_pickup' then
+      if actor_role not in ('admin', 'szef', 'kelner') or current_order.status <> 'ready' or current_order.delivery_failed_at is null then
+        raise exception 'To zamówienie nie czeka na decyzję baru.' using errcode = '42501';
+      end if;
+      update public.orders set delivery_failed_at = null where id = p_order_id;
+
+    when 'hand_off' then
+      if actor_role not in ('admin', 'szef', 'kelner', 'kierowca') or current_order.status <> 'ready' then
+        raise exception 'Zamówienie nie jest gotowe do wydania.' using errcode = '42501';
+      end if;
+      if current_order.type = 'Dostawa' and current_order.out_for_delivery_at is null then
+        raise exception 'Dowóz wydaje kierowca – najpierw musi kliknąć „Jadę”.' using errcode = '42501';
+      end if;
+      if current_order.type = 'Dostawa' and actor_role = 'kelner' then
+        raise exception 'Dostarczenie potwierdza kierowca w swojej aplikacji.' using errcode = '42501';
+      end if;
+      update public.orders set status = 'handed_off', handed_off_at = now(), delivery_failed_at = null where id = p_order_id;
+
+    when 'undo_hand_off' then
+      if actor_role not in ('admin', 'szef', 'kelner') or current_order.status <> 'handed_off' then
+        raise exception 'Tego wydania nie można cofnąć.' using errcode = '42501';
+      end if;
+      update public.orders set status = 'ready', handed_off_at = null, out_for_delivery_at = null, driver_id = null where id = p_order_id;
+
+    when 'cancel_order' then
+      if actor_role not in ('admin', 'szef', 'kelner') or current_order.status not in ('new', 'preparing', 'ready') then
+        raise exception 'Zamówienie anuluje bar.' using errcode = '42501';
+      end if;
+      if exists (
+        select 1 from jsonb_array_elements(current_order.items) as entry
+        where coalesce((entry->>'receipted')::int, 0) > coalesce((entry->>'refunded')::int, 0)
+      ) then
+        raise exception 'Paragon jest już wydrukowany – najpierw zrób zwrot.' using errcode = '42501';
+      end if;
+      update public.orders
+      set status = 'cancelled', cancelled_from = current_order.status, cancelled_at = now(), cancel_reason = left(nullif(trim(p_value), ''), 200),
+          cancelled_by = 'staff', cancel_ack_bar_at = now(), cancel_ack_kitchen_at = now(), delivery_failed_at = null
+      where id = p_order_id;
+
+    when 'restore_order' then
+      if actor_role not in ('admin', 'szef', 'kelner') or current_order.status <> 'cancelled' then
+        raise exception 'Tego zamówienia nie można przywrócić.' using errcode = '42501';
+      end if;
+      update public.orders
+      set status = case when coalesce(current_order.cancelled_from, 'new') = 'new' then 'new' else 'preparing' end,
+          cancelled_from = null, cancelled_at = null, cancel_reason = null,
+          cancelled_by = null, cancel_ack_bar_at = null, cancel_ack_kitchen_at = null
+      where id = p_order_id;
+
+    when 'ack_customer_cancel' then
+      if current_order.status <> 'cancelled' or current_order.cancelled_by is distinct from 'customer' then
+        raise exception 'To zamówienie nie czeka na potwierdzenie.' using errcode = '22023';
+      end if;
+      if p_value = 'kitchen' then
+        update public.orders set cancel_ack_kitchen_at = coalesce(cancel_ack_kitchen_at, now()) where id = p_order_id;
+      else
+        update public.orders set cancel_ack_bar_at = coalesce(cancel_ack_bar_at, now()) where id = p_order_id;
+      end if;
+
+    else
+      raise exception 'Nieznana akcja.' using errcode = '22023';
+  end case;
+end;
+$function$
+
+;
